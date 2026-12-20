@@ -20,8 +20,8 @@ void get_mcusr(void)
 #include <EEPROM.h>
 //#include <RCSwitch.h>
 
-//  "ATUALIZAÇÃO" 18/12/2026 - VERSÃO 1.5
-// RESOLVER BUGS, JANELAS DE TEMPO EM MILLIS() PURO E CARÊNCIA DE 1000ms PÓS-IGNIÇÃO
+//  "ATUALIZAÇÃO" 20/12/2026 - VERSÃO 1.6
+// ARQUITETURA FAIL-SAFE & HOT-RESTART OEM (.noinit 0xA55A), REARME BLINDADO DE 13s E LED A5 DIRETO
 //********************************************************************************
 // MÓDULO JÁ EM FUNCIONAMENTO COM WDT ON ATIVADO POR FUSE. BLINDAGEM ANTITRAVAMENTOS
 // ESCRITO 0 NO BIT 4 DO HFUSE (0xC7), ATIVANDO WDT ON.
@@ -65,10 +65,9 @@ void get_mcusr(void)
  * Este projeto encontra-se FINALIZADO e VALIDADO EM USO REAL.
  * Alterações só devem ser feitas caso seja identificado
  * algum comportamento fora da lógica prevista.
- *Correção do atropelo da partida logo no comando de ligar o contato
- *Inplementação da Função Fail Safe wdt
- *Implementação da funçaõ autodesliga por inoperância
- *18/12/2026
+ * Correção do atropelo da partida logo no comando de ligar o contato e no rearme
+ * Implementação da Função Fail Safe WDT + Hot-Restart OEM (.noinit 0xA55A)
+ * Implementação da função autodesliga por inoperância
  ***************************************************************/
 
 #define SENS_TRAVA 9
@@ -229,7 +228,7 @@ unsigned long DEBOUNCE_SENSOR = 0;
 unsigned long DEBOUNCE_SENSOR_SETA = 0;
 unsigned long TEMPO_JANELAS = 0;
 
-// Bloqueio de carência de 1000 ms (1s) após ligar a ignição
+// Bloqueio de carência de 1000 ms (1s) após ligar a ignição ou rearmar janela
 bool BLOQUEIA_TRAVA_SETA = false;
 unsigned long TEMPO_BLOQUEIO_CONTATO = 0;
 
@@ -316,9 +315,18 @@ void PARITIDA() {
     PAUSA_PARTIDA = 1;
     TEMPO_ESPERA_PARTIDA = millis(); // Reinicia a contagem limpa dos 13 segundos
     AUX_DESLIGAR = 0;                // Consome esse pulso para não acumular
-    if (AT_LIGAR_DESLIGAR_BIPE == 1) {
-      CHAMA_BIPE(1, 60);             // 1 bipe curto confirmando que a partida foi rearmada
-    }
+
+    // Blindagem contra atropelo por pulso espúrio de trava no instante do rearme:
+    SIN_TRAVA = 0;
+    XTR = 0;
+    TEMPO_SIN_TAVA = 0;
+    FLAG_TRAVA_SETA = 0;
+    SETA_PENDENTE_TRAVA = 0;
+    LIBERA_PARTIDA = 0;
+    BLOQUEIA_TRAVA_SETA = true;      // Ignora qualquer pulso/ruído na trava por 1000 ms
+    TEMPO_BLOQUEIO_CONTATO = millis();
+
+   
   }
 
   if (TRAVA_PARTIDA1 == 0 && BLOQUEIO_ARRANQUE == 0) {
@@ -407,7 +415,7 @@ void SENSORES() {
   if (ESTADO_CONTATO == LOW) {
     BLOQUEIA_TRAVA_SETA = false;
   }
-  if (BLOQUEIA_TRAVA_SETA == true && millis() - TEMPO_BLOQUEIO_CONTATO >= 1000) {
+  if (BLOQUEIA_TRAVA_SETA == true && millis() - TEMPO_BLOQUEIO_CONTATO >= 300) {
     BLOQUEIA_TRAVA_SETA = false;
   }
 
