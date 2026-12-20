@@ -20,8 +20,8 @@ void get_mcusr(void)
 #include <EEPROM.h>
 //#include <RCSwitch.h>
 
-//  "ATUALIZAÇÃO" 20/12/2026 - VERSÃO 1.6
-// ARQUITETURA FAIL-SAFE & HOT-RESTART OEM (.noinit 0xA55A), REARME BLINDADO DE 13s E LED A5 DIRETO
+//  "ATUALIZAÇÃO" 20/12/2026 - VERSÃO 1.7
+// ARQUITETURA FAIL-SAFE & HOT-RESTART OEM + BARRAMENTO DE FALHA NO LED A5
 //********************************************************************************
 // MÓDULO JÁ EM FUNCIONAMENTO COM WDT ON ATIVADO POR FUSE. BLINDAGEM ANTITRAVAMENTOS
 // ESCRITO 0 NO BIT 4 DO HFUSE (0xC7), ATIVANDO WDT ON.
@@ -61,13 +61,12 @@ void get_mcusr(void)
  * - Permitir feedback sonoro (bipe) configurável pelo usuário
  * - Manter lógica simples, robusta e confiável
  *
- * OBSERVAÇÃO IMPORTANTE:
- * Este projeto encontra-se FINALIZADO e VALIDADO EM USO REAL.
- * Alterações só devem ser feitas caso seja identificado
- * algum comportamento fora da lógica prevista.
- * Correção do atropelo da partida logo no comando de ligar o contato e no rearme
- * Implementação da Função Fail Safe WDT + Hot-Restart OEM (.noinit 0xA55A)
- * Implementação da função autodesliga por inoperância
+ * EVOLUÇÃO v1.7 (OEM FAIL-SAFE):
+ * - Hot-Restart em RAM .noinit (0xA55A) sem desgaste de EEPROM
+ * - Carência calibrada de 300ms pós-ignição e pós-rearme
+ * - Barramento físico de falha no LED A5 (ERRO_CRITICO_LED)
+ *   auditando: marcha durante arranque, curto trava+destrava
+ *   e coerência física (Read-Back Check) das saídas.
  ***************************************************************/
 
 #define SENS_TRAVA 9
@@ -228,9 +227,12 @@ unsigned long DEBOUNCE_SENSOR = 0;
 unsigned long DEBOUNCE_SENSOR_SETA = 0;
 unsigned long TEMPO_JANELAS = 0;
 
-// Bloqueio de carência de 1000 ms (1s) após ligar a ignição ou rearmar janela
+// Bloqueio de carência de 300 ms após ligar a ignição ou rearmar janela
 bool BLOQUEIA_TRAVA_SETA = false;
 unsigned long TEMPO_BLOQUEIO_CONTATO = 0;
+
+// Barramento único de falha crítica ligado ao LED A5 (dispara reset WDT em 400 ms)
+bool ERRO_CRITICO_LED = false;
 
 void setup() {
   //clock_prescale_set(clock_div_4); // Desnecessário com lfuse = 0xE2 + MiniCore Internal 2 MHz
@@ -238,6 +240,7 @@ void setup() {
   wdt_disable();
 
   AT_LIGAR_DESLIGAR_BIPE = EEPROM.read(5);
+  ERRO_CRITICO_LED = false;
 
   pinMode(ARRANQUE, OUTPUT);
   pinMode(CONTATO, OUTPUT);
@@ -269,12 +272,13 @@ void setup() {
   digitalWrite(EMBREAGEM, LOW);
   digitalWrite(ARRANQUE, LOW);
   digitalWrite(BIPE_BUZINA, LOW);
+  digitalWrite(SINAL_RESPOSTA, LOW);
  
   wdt_enable(WDTO_1S);
 }
 
 void loop() {
-  SUPERVISOR_WDT();           // fail safe
+  SUPERVISOR_WDT();           // fail safe e auditoria do barramento LED A5
   DESLIGA_POR_INOPERANCIA();  // DESLIGAR O CARRO EM DETERMINADO TEMPO CASO NÃO LIGUE O MOTOR
   
   if (ESTADO_CONTATO == LOW) {
@@ -323,10 +327,8 @@ void PARITIDA() {
     FLAG_TRAVA_SETA = 0;
     SETA_PENDENTE_TRAVA = 0;
     LIBERA_PARTIDA = 0;
-    BLOQUEIA_TRAVA_SETA = true;      // Ignora qualquer pulso/ruído na trava por 1000 ms
+    BLOQUEIA_TRAVA_SETA = true;      // Ignora qualquer pulso/ruído na trava por 300 ms
     TEMPO_BLOQUEIO_CONTATO = millis();
-
-   
   }
 
   if (TRAVA_PARTIDA1 == 0 && BLOQUEIO_ARRANQUE == 0) {
@@ -411,7 +413,7 @@ void SENSORES() {
   //==============>SENSOR TRAVA<=================================================================
   EST_SENS_TRAVA = digitalRead(SENS_TRAVA);
 
-  // Libera o bloqueio após 1000 ms (1s) com o contato ligado (ou imediatamente se o contato desligar)
+  // Libera o bloqueio após 300 ms com o contato ligado (filtra repique elétrico sem atrasar o comando na chave)
   if (ESTADO_CONTATO == LOW) {
     BLOQUEIA_TRAVA_SETA = false;
   }
@@ -628,8 +630,8 @@ void JANELAS_TEMPORAIS() {
 void EVENTOS_LIGAR_DESLIGAR_IGNICAO() {
   //====>EVENTO DE LIGAR O CONTATO<=============================================================
   if (SIN_DESTRAVA == 2 && ESTADO_CONTATO == LOW && LIBERA_IGNICAO == 1) {
-    BLOQUEIA_TRAVA_SETA = true;           // Bloqueia trava+seta por 1000 ms (1s) pós-ignição
-    TEMPO_BLOQUEIO_CONTATO = millis();    // Inicia contagem dos 1000 ms
+    BLOQUEIA_TRAVA_SETA = true;           // Bloqueia trava+seta por 300 ms pós-ignição
+    TEMPO_BLOQUEIO_CONTATO = millis();    // Inicia contagem dos 300 ms
     BLOQUEIO_ARRANQUE = 1;
     DETECT_PARTIDA = 0;
     TEMPO_ESPERA_SEM_PARTIDA = millis();
@@ -777,7 +779,7 @@ void ALTERNAR_MODO_CHAVE() {
 }
 
 void RESPOSTS_SIN_TRAVA_DESTRAVA() {
-  if (digitalRead(SENS_DESTRAVA) == HIGH || digitalRead(SENS_TRAVA) == HIGH) {
+  if (digitalRead(SENS_DESTRAVA) == HIGH || digitalRead(SENS_TRAVA) == HIGH || ERRO_CRITICO_LED == true) {
     digitalWrite(SINAL_RESPOSTA, HIGH);
   } else {
     digitalWrite(SINAL_RESPOSTA, LOW);
@@ -815,76 +817,6 @@ void TRAVA_IN_MARCHA() {
     TEMPO_ARRANQUE = 0;
   }
 }
-/*
-void BOT_EXTRA_PROG() {    
-  static unsigned long TEMPO_LIGAR_DESLIGAR_BIPE = 0;
-  EST_SENS_TRAVA1 = digitalRead(SENS_TRAVA);
-  EST_SENS_DESTRAVA2 = digitalRead(SENS_DESTRAVA);
-  EST_SENS_SETA3 = digitalRead(SENS_SETA);
-  EST_SENS_SETA4 = digitalRead(SENS_SETA);
-
-  if (EST_SENS_TRAVA1 == LOW && ESTANT_SENS_TRAVA1 == HIGH && ESTADO_CONTATO == LOW && EST_SENS_CONTATO == LOW) {
-    if (LIBERA_LIGAR_DESLIGAR_BIPE == 1) {
-      XTB = 1;
-      XTS_TR = 1;
-      BOT_IN_TR = 0;
-      FLAG_SENS_SETA_TR_ATRASO = 1;
-      TEMPO_ZERA_G_SEN_TR = millis(); 
-      TEMPO_ZERA_ATIVA_DES_BIPE = millis();
-      ZERA_ATIVA_DES_BIPE = 0;
-    }
-  }
-  ESTANT_SENS_TRAVA1 = EST_SENS_TRAVA1;
-
-  if (XTS_TR == 1 && millis() - TEMPO_ZERA_G_SEN_TR > 700) {
-    XTS_TR = 0;
-    AUX_BOT_IN_TR = 1; 
-  }
-
-  if (BOT_IN_TR == 0 && AUX_BOT_IN_TR == 1) {
-    if (millis() - TEMPO_LIGAR_DESLIGAR_BIPE >= 180) {
-      TEMPO_LIGAR_DESLIGAR_BIPE = millis();
-      LIGAR_DESLIGAR_BIPE++;
-
-      if (LIGAR_DESLIGAR_BIPE > 3) {
-        LIGAR_DESLIGAR_BIPE = 0;
-      }
-      AUX_BOT_IN_TR = 0;
-    }
-  }
-
-  if (FLAG_SENS_SETA_TR_ATRASO == 1 && EST_SENS_SETA4 == LOW && ESTANT_SENS_SETA4 == HIGH) {
-    BOT_IN_TR = 1;
-  }
-  ESTANT_SENS_SETA4 = EST_SENS_SETA4;
-
-  if (EST_SENS_DESTRAVA2 == LOW && ESTANT_SENS_DESTRAVA2 == HIGH && ESTADO_CONTATO == LOW && EST_SENS_CONTATO == LOW) {
-    FLAG_SENS_SETA_TR_ATRASO = 0;
-    XTS_TR = 0;
-    FLAG_SENS_SETA_DT_ATRASO = 1;
-    BOT_IN_DT = 0; 
-    XTST = 1;
-    TEMPO_ZERA_G_SEN_DT = millis();
-    TEMPO_ZERA_LIBERA_LIGAR_DESLIGAR_BIPE = millis();
-  }
-
-  if (XTST == 1 && millis() - TEMPO_ZERA_G_SEN_DT > 700) {
-    XTST = 0;
-    XTB1 = 1;
- 
-    if (BOT_IN_DT == 0) {
-      LIBERA_LIGAR_DESLIGAR_BIPE = 1;
-      TEMPO_LIGAR_DESLIGAR_BIPE = 0;
-    } 
-  }
-  ESTANT_SENS_DESTRAVA2 = EST_SENS_DESTRAVA2;
-
-  if (FLAG_SENS_SETA_DT_ATRASO == 1 && EST_SENS_SETA3 == LOW && ESTANT_SENS_SETA3 == HIGH) {
-    BOT_IN_DT = 1;
-  }
-  ESTANT_SENS_SETA3 = EST_SENS_SETA3;    
-}
-*/
 
 void BOT_EXTRA_PROG() {
   // Estados:
@@ -1000,6 +932,32 @@ void SUPERVISOR_WDT() {
   uint8_t CHAVE_WDT_1 = 0;
   uint8_t CHAVE_WDT_2 = 0;
 
+  // --- AUDITORIA DE FALHAS CRÍTICAS PLUGADAS NO BARRAMENTO DO LED A5 ---
+  // 1. Engatou marcha durante o giro do motor de arranque
+  if (digitalRead(ARRANQUE) == HIGH && digitalRead(SENS_NEUTRO) == HIGH) {
+    digitalWrite(ARRANQUE, LOW);
+    digitalWrite(EMBREAGEM, LOW);
+    ERRO_CRITICO_LED = true;
+  }
+
+  // 2. Curto simultâneo nas entradas de trava e destrava
+  if (digitalRead(SENS_TRAVA) == HIGH && digitalRead(SENS_DESTRAVA) == HIGH) {
+    ERRO_CRITICO_LED = true;
+  }
+
+  // 3. Incoerência física (saída ligada quando a variável lógica manda estar desligada)
+  if ((ESTADO_CONTATO == LOW && digitalRead(CONTATO) == HIGH) ||
+      (ESTADO_ARRANQUE == LOW && digitalRead(ARRANQUE) == HIGH)) {
+    digitalWrite(ARRANQUE, LOW);
+    ERRO_CRITICO_LED = true;
+  }
+
+  // Se qualquer falha crítica foi detectada, força o LED A5 em HIGH imediatamente
+  if (ERRO_CRITICO_LED) {
+    digitalWrite(SINAL_RESPOSTA, HIGH);
+  }
+  // ----------------------------------------------------------------------
+
   // 1. SINAL_RESPOSTA (A5): se ficar HIGH > 400 ms, para de chamar wdt_reset()
   if (digitalRead(SINAL_RESPOSTA) == HIGH) {
     if (T_SUP_SINAL_RESPOSTA == 0) T_SUP_SINAL_RESPOSTA = millis();
@@ -1027,8 +985,8 @@ void SUPERVISOR_WDT() {
     OK_ARRANQUE = 1;
   }
 
-  // Só alimenta o WDT se TODAS as portas estiverem saudáveis
-  if (OK_SINAL_RESPOSTA == 1 && OK_BIPE_BUZINA == 1 && OK_ARRANQUE == 1) {
+  // Só alimenta o WDT se TODAS as portas estiverem saudáveis e sem erro crítico
+  if (OK_SINAL_RESPOSTA == 1 && OK_BIPE_BUZINA == 1 && OK_ARRANQUE == 1 && !ERRO_CRITICO_LED) {
     CHAVE_WDT_1 = 0x55;
   }
   if (CHAVE_WDT_1 == 0x55) {
