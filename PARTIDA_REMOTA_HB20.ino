@@ -862,110 +862,89 @@ void BOT_EXTRA_PROG() {
 */
 
 void BOT_EXTRA_PROG() {
-  // Estados da máquina:
+  // Estados:
   // 0 = Ocioso
-  // 1 = Pulso Destrava em andamento (monitorando seta)
-  // 2 = Aguardando janela pós-Destrava (750ms sem seta)
-  // 3 = Pulso Trava em andamento (monitorando seta)
-  // 4 = Aguardando janela pós-Trava (750ms sem seta)
+  // 1 = Destrava acionado (monitorando seta desde o clique até 750ms após soltar)
+  // 2 = Trava acionado (monitorando seta desde o clique até 750ms após soltar)
   static uint8_t ESTADO_PROG = 0;
   static unsigned long T_JANELA_PROG = 0;
-  static unsigned long T_DEBOUNCE_PROG = 0;
-  static uint8_t ULTIMO_TR_PROG = LOW;
-  static uint8_t ULTIMO_DT_PROG = LOW;
+  static uint8_t ULTIMO_TR_PROG = HIGH;
+  static uint8_t ULTIMO_DT_PROG = HIGH;
   static uint8_t ULTIMA_SETA_PROG = HIGH;
-
-  // 1. Trava de segurança: só funciona com ignição desligada, fora de partida
-  //    e sem uso recente da chave (SIN_DESTRAVA == 0 e SIN_TRAVA == 0)
-  if (ESTADO_CONTATO == HIGH || digitalRead(SENS_CONTATO) == HIGH || ATIVA_ARRANQUE == 1 || SIN_DESTRAVA > 0 || SIN_TRAVA > 0) {
-    ESTADO_PROG = 0;
-    LIBERA_LIGAR_DESLIGAR_BIPE = 0;
-    LIGAR_DESLIGAR_BIPE = 0;
-    return;
-  }
-
-  // 2. Debounce de 35ms para evitar ruído elétrico
-  if (millis() - T_DEBOUNCE_PROG < 35) return;
-  T_DEBOUNCE_PROG = millis();
+  static bool SETA_DETECTADA_PROG = false;
 
   uint8_t TR_ATUAL   = digitalRead(SENS_TRAVA);
   uint8_t DT_ATUAL   = digitalRead(SENS_DESTRAVA);
   uint8_t SETA_ATUAL = digitalRead(SENS_SETA);
 
-  // Detecta se a seta piscou (borda de descida OU nível LOW ativo)
-  bool SETA_ACIONADA = (SETA_ATUAL == LOW) || (SETA_ATUAL == LOW && ULTIMA_SETA_PROG == HIGH);
+  // Detecta pulso de seta na mesma polaridade original (HIGH -> LOW)
+  if (SETA_ATUAL == LOW && ULTIMA_SETA_PROG == HIGH) {
+    SETA_DETECTADA_PROG = true;
+  }
   ULTIMA_SETA_PROG = SETA_ATUAL;
 
-  // BLINDAGEM GLOBAL: Se a seta acionar a qualquer momento durante a análise,
-  // veio do telecomando da chave -> ABORTA TUDO!
-  if (SETA_ACIONADA && ESTADO_PROG != 0) {
+  // Trava de segurança: só funciona com ignição desligada
+  if (ESTADO_CONTATO == HIGH || EST_SENS_CONTATO == HIGH || ATIVA_ARRANQUE == 1) {
+    ESTADO_PROG = 0;
+    LIBERA_LIGAR_DESLIGAR_BIPE = 0;
+    LIGAR_DESLIGAR_BIPE = 0;
+    ULTIMO_TR_PROG = TR_ATUAL;
+    ULTIMO_DT_PROG = DT_ATUAL;
+    return;
+  }
+
+  // Se a seta piscou durante a análise, aborta na hora (foi a chave!)
+  if (SETA_DETECTADA_PROG && ESTADO_PROG != 0) {
     ESTADO_PROG = 0;
     LIBERA_LIGAR_DESLIGAR_BIPE = 0;
     LIGAR_DESLIGAR_BIPE = 0;
     XTB = 0;
     XTB1 = 0;
+    SETA_DETECTADA_PROG = false;
     ULTIMO_TR_PROG = TR_ATUAL;
     ULTIMO_DT_PROG = DT_ATUAL;
     return;
   }
 
   switch (ESTADO_PROG) {
-    case 0: // OCIOSO: Aguarda início de um pulso puro (sem seta)
-      if (DT_ATUAL == HIGH && ULTIMO_DT_PROG == LOW && TR_ATUAL == LOW && !SETA_ACIONADA) {
-        ESTADO_PROG = 1; // Começou pulso de DESTRAVA
-        T_JANELA_PROG = millis();
-      } 
-      else if (TR_ATUAL == HIGH && ULTIMO_TR_PROG == LOW && DT_ATUAL == LOW && LIBERA_LIGAR_DESLIGAR_BIPE == 1 && !SETA_ACIONADA) {
-        ESTADO_PROG = 3; // Começou pulso de TRAVA (já habilitado pelo destrava interno)
+    case 0: // OCIOSO
+      SETA_DETECTADA_PROG = false;
+
+      // Início de pulso DESTRAVA (borda HIGH -> LOW igual ao seu código original)
+      if (DT_ATUAL == LOW && ULTIMO_DT_PROG == HIGH) {
+        ESTADO_PROG = 1;
         T_JANELA_PROG = millis();
       }
-      break;
-
-    case 1: // PULSO DESTRAVA ATIVO
-      if (DT_ATUAL == LOW) {
-        // Soltou o botão de destrava sem seta até agora -> inicia janela de confirmação
+      // Início de pulso TRAVA (só se já liberou pelo destrava interno)
+      else if (TR_ATUAL == LOW && ULTIMO_TR_PROG == HIGH && LIBERA_LIGAR_DESLIGAR_BIPE == 1) {
         ESTADO_PROG = 2;
         T_JANELA_PROG = millis();
-      } else if (millis() - T_JANELA_PROG > 1500) {
-        // Pulso preso por mais de 1.5s -> aborta por segurança
+      }
+      break;
+
+    case 1: // VALIDANDO DESTRAVA (aguarda 750ms sem nenhuma piscada de seta)
+      if (millis() - T_JANELA_PROG >= 750) {
+        if (!SETA_DETECTADA_PROG) {
+          LIBERA_LIGAR_DESLIGAR_BIPE = 1;
+          LIGAR_DESLIGAR_BIPE = 0;
+          XTB1 = 1;
+          TEMPO_ZERA_LIBERA_LIGAR_DESLIGAR_BIPE = millis();
+        }
         ESTADO_PROG = 0;
       }
       break;
 
-    case 2: // JANELA PÓS-DESTRAVA (750ms garantindo que a BCM não vai piscar a seta)
-      if (TR_ATUAL == HIGH || DT_ATUAL == HIGH) {
-        // Outro botão apertado rápido demais antes de validar -> aborta
-        ESTADO_PROG = 0;
-      } else if (millis() - T_JANELA_PROG >= 750) {
-        // Confirmado! Foi o botão interno de DESTRAVA
-        LIBERA_LIGAR_DESLIGAR_BIPE = 1;
-        LIGAR_DESLIGAR_BIPE = 0;
-        XTB1 = 1;
-        TEMPO_ZERA_LIBERA_LIGAR_DESLIGAR_BIPE = millis();
-        ESTADO_PROG = 0;
-      }
-      break;
-
-    case 3: // PULSO TRAVA ATIVO
-      if (TR_ATUAL == LOW) {
-        // Soltou o botão de trava sem seta até agora -> inicia janela de confirmação
-        ESTADO_PROG = 4;
-        T_JANELA_PROG = millis();
-      } else if (millis() - T_JANELA_PROG > 1500) {
-        ESTADO_PROG = 0;
-      }
-      break;
-
-    case 4: // JANELA PÓS-TRAVA (750ms garantindo que a BCM não vai piscar a seta)
-      if (DT_ATUAL == HIGH) {
-        // Se apertar destrava no meio, aborta
-        ESTADO_PROG = 0;
-      } else if (millis() - T_JANELA_PROG >= 750) {
-        // Confirmado! Foi um clique válido no botão interno de TRAVA
-        LIGAR_DESLIGAR_BIPE++;
-        XTB = 1;
-        TEMPO_ZERA_ATIVA_DES_BIPE = millis();
-        ZERA_ATIVA_DES_BIPE = 0;
+    case 2: // VALIDANDO TRAVA (aguarda 750ms sem nenhuma piscada de seta)
+      if (millis() - T_JANELA_PROG >= 750) {
+        if (!SETA_DETECTADA_PROG) {
+          LIGAR_DESLIGAR_BIPE++;
+          if (LIGAR_DESLIGAR_BIPE > 3) {
+            LIGAR_DESLIGAR_BIPE = 0;
+          }
+          XTB = 1;
+          TEMPO_ZERA_ATIVA_DES_BIPE = millis();
+          ZERA_ATIVA_DES_BIPE = 0;
+        }
         ESTADO_PROG = 0;
       }
       break;
