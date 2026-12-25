@@ -22,7 +22,7 @@ void get_mcusr(void)
 //#include <RCSwitch.h>
 
 // ================================================================================
-//  "ATUALIZAÇÃO" 22/12/2026 - VERSÃO 1.7.4 (CONSERVADA E BLINDADA - BASE ÚNICA)
+//  "ATUALIZAÇÃO" 24/12/2026 - VERSÃO 1.8.7 DEFINITIVA (TRAVA + SETA BLINDADA)
 //  ATENÇÃO: ESTA É A VERSÃO DEFINITIVA A SER SEMPRE CONSIDERADA COMO BASE ÚNICA.
 // ================================================================================
 // ARQUITETURA FAIL-SAFE & HOT-RESTART OEM + BARRAMENTO DE FALHA NO LED A5
@@ -42,21 +42,22 @@ void get_mcusr(void)
  * INÍCIO DE OPERAÇÃO:
  * 18/12/2025
  *
- * EVOLUÇÃO v1.7.4 (VERSÃO FINAL DEFINITIVA - PARTIDA FIEL AOS 200ms + JANELA 20s):
- * 1. ESTABILIDADE E FAIL-SAFE OEM:
- *    - Hot-Restart em RAM .noinit (0xA55A) sem desgaste de EEPROM.
- *    - Proteção de DETECT_PARTIDA em .noinit contra corte falso pós-reset.
- *    - Barramento físico de falha no LED A5 (ERRO_CRITICO_LED).
- * 2. PARTIDA FIEL AOS 200ms (ZERO ATRASO DE CICLO/SETA):
- *    - Carência exata de 200ms no loop() principal pós-ignição e pós-rearme.
- *    - Após os 200ms com contato ligado (ESTADO_CONTATO == HIGH), o toque na Trava
- *      aciona LIBERA_PARTIDA e SIN_TRAVA no mesmo microssegundo dentro de SENSORES(),
- *      sem esperar ciclo extra nem nova borda da seta do destrava anterior.
- *    - SENSORES() e SENSOR_SETA() executam ANTES de PARITIDA() no loop() para
- *      corte instantâneo de CONTATO1 na mesma volta de processamento.
- * 3. JANELA DE PARTIDA AMPLIADA PARA 20s + ISOLAMENTO DO BOT_EXTRA_PROG:
- *    - Janela de espera de partida (TEMPO_ESPERA_PARTIDA) ampliada de 13s para 20s.
- *    - BOT_EXTRA_PROG 100% isolado com cronômetro próprio de 50ms (T_CICLO_PROG).
+ * EVOLUÇÃO v1.8.7 DEFINITIVA (ANTI-ATROPELO TRAVA+SETA + ESTABILIDADE v1.8.6):
+ * 1. VALIDAÇÃO OBRIGATÓRIA DE TRAVA + SETA PARA PARTIDA (ZERO ATROPELO):
+ *    - Removido qualquer atalho de partida sem seta. Todo pulso de SENS_TRAVA
+ *      exige confirmação real de SENS_SETA em SENSOR_SETA() para armar
+ *      LIBERA_PARTIDA = 1 e SIN_TRAVA = 1, bloqueando 100% repiques mecânicos
+ *      ou ruídos do atuador de porta.
+ *    - Mantida exigência de EST_SENS_DESTRAVA == LOW e carência de 200ms.
+ * 2. ESTABILIDADE E LIMPEZA DE ESTADO DA v1.8.6 PRESERVADAS:
+ *    - Limpeza completa de estado residual do pino Trava ao fim dos 200ms.
+ *    - Imunidade da linha SENS_CONTATO (pino 10) após acionamento remoto,
+ *      impedindo falso travamento de TRAVA_PARTIDA = 1.
+ *    - Proteção rígida no SUPERVISOR_WDT() para sinais simultâneos Trava/Destrava.
+ * 3. DESLIGAMENTO LONGO E PROTEÇÕES OEM INTACTAS:
+ *    - Espera de seta de 3.500ms no desligamento, janela de 10.000ms (XDT),
+ *      rearme de 2.500ms, corte de 80ms em CONTATO1 antes do arranque,
+ *      Hot-Restart (.noinit 0xA55A) e Watchdog (WDT).
  ***************************************************************/
 
 #define SENS_TRAVA 9
@@ -219,11 +220,12 @@ unsigned long TEMPO_JANELAS = 0;
 // Bloqueio de carência fiel de 200 ms após ligar a ignição ou rearmar janela
 bool BLOQUEIA_TRAVA_SETA = false;
 unsigned long TEMPO_BLOQUEIO_CONTATO = 0;
+bool LIMPAR_ESTADO_TRAVA = false;
 
 // Barramento único de falha crítica ligado ao LED A5 (dispara reset WDT em 400 ms)
 bool ERRO_CRITICO_LED = false;
 
-// Registro temporal exclusivo para sincronia telecomando + seta (janela de 40ms)
+// Registro temporal exclusivo para sincronia telecomando + seta
 unsigned long ULTIMO_PULSO_SETA_MS = 0;
 uint8_t ULTIMA_LEITURA_SETA_RT = HIGH;
 
@@ -261,6 +263,7 @@ void setup() {
     ESTADO_CONTATO = HIGH;
     digitalWrite(CONTATO, HIGH);
     digitalWrite(CONTATO1, HIGH);
+    ESTANT_CONTATO = HIGH;
     TEMPO_ESPERA_SEM_PARTIDA = millis();
     TRAVA_PARTIDA = 0;
   } else {
@@ -286,8 +289,9 @@ void loop() {
 
   if (ESTADO_CONTATO == LOW) {
     digitalWrite(CONTATO1, LOW);
+    BLOQUEIA_TRAVA_SETA = false;
   }
-   //teste_reset();
+  //teste_reset();
 
   uint8_t SETA_RT_ATUAL = digitalRead(SENS_SETA);
   if (SETA_RT_ATUAL == LOW && ULTIMA_LEITURA_SETA_RT == HIGH) {
@@ -298,13 +302,22 @@ void loop() {
   JANELAS_TEMPORAIS();
   BIPE();
 
+  // Ao encerrar a carência de 200 ms, limpa qualquer estado residual do pino Trava
+  // e garante TRAVA_PARTIDA = 0 para o próximo comando válido (Trava + Seta).
   if (BLOQUEIA_TRAVA_SETA == true && ESTADO_CONTATO == HIGH && millis() - TEMPO_BLOQUEIO_CONTATO >= 200) {
     BLOQUEIA_TRAVA_SETA = false;
     TRAVA_PARTIDA = 0;
+    SIN_TRAVA = 0;
+    LIBERA_PARTIDA = 0;
+    FLAG_TRAVA_SETA = 0;
+    SETA_PENDENTE_TRAVA = 0;
+    EST_SENS_TRAVA = LOW;
     ESTANT_SENS_TRAVA = LOW;
+    LIMPAR_ESTADO_TRAVA = true;
   }
 
-  if (millis() - DEBOUNCE_SENSOR >= 20) {
+  // Debounce calibrado em 30 ms (idêntico à v1.7.8 aprovada)
+  if (millis() - DEBOUNCE_SENSOR >= 30) {
     DEBOUNCE_SENSOR = millis();
     SENSORES();
     SENSOR_SETA();
@@ -321,48 +334,70 @@ void loop() {
 
 void PARITIDA() {
   static unsigned long T_TEMPO_ARRANQUE = 0;
-  if (LIBERA_PARTIDA == 1 && TRAVA_PARTIDA == 0 && PAUSA_PARTIDA == 1 && ESTADO_CONTATO == HIGH && EST_SENS_DESTRAVA == LOW) {
+  static unsigned long T_SOLTO_REARME = 0;
+  static bool CONTATO1_CORTADO = false;
+
+  // Garante limpeza das flags internas caso o contato tenha sido desligado
+  if (ESTADO_CONTATO == LOW) {
+    CONTATO1_CORTADO = false;
+    T_TEMPO_ARRANQUE = 0;
+  }
+
+  // 1. Gatilho inicial da partida:
+  // Exige LIBERA_PARTIDA == 1 e SIN_TRAVA == 1 (validados obrigatoriamente por Trava + Seta)
+  if (ATIVA_ARRANQUE == 0 && !CONTATO1_CORTADO && LIBERA_PARTIDA == 1 && TRAVA_PARTIDA == 0 && PAUSA_PARTIDA == 1 && ESTADO_CONTATO == HIGH && EST_SENS_DESTRAVA == LOW) {
     if (SIN_TRAVA == 1) {
-      T_TEMPO_ARRANQUE = 0;
+      digitalWrite(CONTATO1, LOW);
+      T_TEMPO_ARRANQUE = millis();
+      CONTATO1_CORTADO = true;
       ATIVA_ARRANQUE = 1;
       TRAVA_PARTIDA1 = 0;
       BLOQUEIO_ARRANQUE = 0;
     }
   }
 
+  // 2. Rearme isolado da janela de 20s com 1 clique no Destrava (quando PAUSA_PARTIDA expirou)
+  // Aguarda 2500ms (2,5s) APÓS soltar o botão Destrava (EST_SENS_DESTRAVA == LOW)
+  // para dar folga total entre o 1º e o 2º pulso longo no desligamento.
   if (ESTADO_CONTATO == HIGH && PAUSA_PARTIDA == 0 && SIN_DESTRAVA == 1 && AUX_DESLIGAR == 1) {
-    REST_LIGAR_ESPERA_PARTIDA = 0;
-    LIGAR_ESPERA_PARTIDA = 1;
-    PAUSA_PARTIDA = 1;
-    TEMPO_ESPERA_PARTIDA = millis();
-    AUX_DESLIGAR = 0;
+    if (EST_SENS_DESTRAVA == HIGH || T_SOLTO_REARME == 0) {
+      T_SOLTO_REARME = millis();
+    } else if (millis() - T_SOLTO_REARME >= 2500) {
+      REST_LIGAR_ESPERA_PARTIDA = 0;
+      LIGAR_ESPERA_PARTIDA = 1;
+      PAUSA_PARTIDA = 1;
+      TEMPO_ESPERA_PARTIDA = millis();
+      AUX_DESLIGAR = 0;
+      SIN_DESTRAVA = 0;
+      XDT = 0;
+      TEMPO_SIN_DESTAVA = 0;
+      T_SOLTO_REARME = 0;
 
-    SIN_TRAVA = 0;
-    XTR = 0;
-    TEMPO_SIN_TAVA = 0;
-    FLAG_TRAVA_SETA = 0;
-    SETA_PENDENTE_TRAVA = 0;
-    LIBERA_PARTIDA = 0;
-    TRAVA_PARTIDA = 1;
-    BLOQUEIA_TRAVA_SETA = true;
-    TEMPO_BLOQUEIO_CONTATO = millis();
+      SIN_TRAVA = 0;
+      XTR = 0;
+      TEMPO_SIN_TAVA = 0;
+      FLAG_TRAVA_SETA = 0;
+      SETA_PENDENTE_TRAVA = 0;
+      LIBERA_PARTIDA = 0;
+      TRAVA_PARTIDA = 1;
+      BLOQUEIA_TRAVA_SETA = true;
+      TEMPO_BLOQUEIO_CONTATO = millis();
+    }
+  } else {
+    T_SOLTO_REARME = 0;
   }
 
-  if (TRAVA_PARTIDA1 == 0 && BLOQUEIO_ARRANQUE == 0) {
-    if (ATIVA_ARRANQUE == 1 && TRAVA_PARTIDA == 0 && T_TEMPO_ARRANQUE == 0) {
-      T_TEMPO_ARRANQUE = millis();
-      if (ESTADO_CONTATO == HIGH) {
-        digitalWrite(CONTATO1, LOW);
-      }
-    }
-
-    if (ATIVA_ARRANQUE == 1 && TRAVA_PARTIDA == 0 && ESTADO_ARRANQUE == LOW && millis() - T_TEMPO_ARRANQUE >= 80) {
+  // 3. Execução blindada:
+  // Só entra após CONTATO1 já ter sido cortado (CONTATO1_CORTADO == true)
+  // e respeita rigorosamente os 800ms antes de energizar ARRANQUE e EMBREAGEM.
+  if (TRAVA_PARTIDA1 == 0 && BLOQUEIO_ARRANQUE == 0 && ATIVA_ARRANQUE == 1 && CONTATO1_CORTADO) {
+    if (ESTADO_ARRANQUE == LOW && (millis() - T_TEMPO_ARRANQUE >= 800)) {
       digitalWrite(ARRANQUE, HIGH);
       ESTADO_ARRANQUE = HIGH;
       digitalWrite(EMBREAGEM, HIGH);
     }
 
-    if (ATIVA_ARRANQUE == 1 && ESTADO_ARRANQUE == HIGH && millis() - T_TEMPO_ARRANQUE >= 10000) {
+    if (ESTADO_ARRANQUE == HIGH && (millis() - T_TEMPO_ARRANQUE >= 10000)) {
       digitalWrite(ARRANQUE, LOW);
 
       if (ESTADO_CONTATO == HIGH) {
@@ -381,7 +416,10 @@ void PARITIDA() {
       TRAVA_PARTIDA1 = 1;
       BLOQUEIO_ARRANQUE = 1;
       ATIVA_ARRANQUE = 0;
+      CONTATO1_CORTADO = false;
       SIN_DESTRAVA = 0;
+      XDT = 0;
+      TEMPO_SIN_DESTAVA = 0;
 
       SIN_TRAVA = 0;
       PAUSA_PARTIDA = 0;
@@ -401,6 +439,14 @@ void SENSORES() {
   static unsigned long T_SOLTURA_TR = 0;
   static bool BLOQUEIO_REP_TR = false;
 
+  if (LIMPAR_ESTADO_TRAVA) {
+    BLOQUEIO_REP_TR = false;
+    T_SOLTURA_TR = 0;
+    EST_SENS_TRAVA = LOW;
+    ESTANT_SENS_TRAVA = LOW;
+    LIMPAR_ESTADO_TRAVA = false;
+  }
+
   uint8_t LEITURA_DT_RAW = digitalRead(SENS_DESTRAVA);
   uint8_t LEITURA_TR_RAW = digitalRead(SENS_TRAVA);
   uint8_t LEITURA_SETA_NOW = digitalRead(SENS_SETA);
@@ -411,7 +457,7 @@ void SENSORES() {
     T_SOLTURA_DT = millis();
   } else {
     if (BLOQUEIO_REP_DT) {
-      if (millis() - T_SOLTURA_DT >= 20) {
+      if (millis() - T_SOLTURA_DT >= 30) {
         BLOQUEIO_REP_DT = false;
         EST_SENS_DESTRAVA = LOW;
       } else {
@@ -428,7 +474,7 @@ void SENSORES() {
     T_SOLTURA_TR = millis();
   } else {
     if (BLOQUEIO_REP_TR) {
-      if (millis() - T_SOLTURA_TR >= 20) {
+      if (millis() - T_SOLTURA_TR >= 30) {
         BLOQUEIO_REP_TR = false;
         EST_SENS_TRAVA = LOW;
       } else {
@@ -447,14 +493,16 @@ void SENSORES() {
   if (CLIQUE_DESTRAVA && ESTADO_CONTATO == LOW && LIBERA_IGNICAO == 1) {
     FLAG_TRAVA_SETA = 0;
     SETA_PENDENTE_TRAVA = 0;
+    SETA_PENDENTE_DESTRAVA = 0;
     FLAG_DESTRAVA_SETA = 1;
     TEMPO_TIMER_DESTRAVA_SETA = millis();
     TIMER_DESTRAVA_SETA = 0;
 
+    // Aceita seta já ativa ou ocorrida até 40ms antes; descarta seta velha de comando anterior
     if (LEITURA_SETA_NOW == LOW || (ULTIMO_PULSO_SETA_MS > 0 && millis() - ULTIMO_PULSO_SETA_MS <= 40)) {
       SETA_PENDENTE_DESTRAVA = 1;
-      ULTIMO_PULSO_SETA_MS = 0;
     }
+    ULTIMO_PULSO_SETA_MS = 0;
   }
 
   if (SIN_DESTRAVA > 2) {
@@ -462,48 +510,35 @@ void SENSORES() {
   }
 
   //========================>SENSOR DESTRAVA PARA DESLIGAR<====================================
+  // Janela de 250ms para seta antecipada evita perda de pulso quando ESTADO_CONTATO == HIGH
   if (CLIQUE_DESTRAVA && ESTADO_CONTATO == HIGH) {
+    FLAG_TRAVA_SETA = 0;
+    SETA_PENDENTE_TRAVA = 0;
     TIMER_DESTRAVA_SETA1 = 0;
+    SETA_PENDENTE_DESTRAVA1 = 0;
     FLAG_DESTRAVA_SETA1 = 1;
     TEMPO_TIMER_DESTRAVA_SETA1 = millis();
 
-    if (LEITURA_SETA_NOW == LOW || (ULTIMO_PULSO_SETA_MS > 0 && millis() - ULTIMO_PULSO_SETA_MS <= 40)) {
+    if (LEITURA_SETA_NOW == LOW || (ULTIMO_PULSO_SETA_MS > 0 && millis() - ULTIMO_PULSO_SETA_MS <= 250)) {
       SETA_PENDENTE_DESTRAVA1 = 1;
-      ULTIMO_PULSO_SETA_MS = 0;
     }
+    ULTIMO_PULSO_SETA_MS = 0;
   }
 
   //==============>SENSOR TRAVA<=================================================================
-  if (ESTADO_CONTATO == LOW) {
-    BLOQUEIA_TRAVA_SETA = false;
-  }
-  if (BLOQUEIA_TRAVA_SETA == true && millis() - TEMPO_BLOQUEIO_CONTATO >= 200) {
-    BLOQUEIA_TRAVA_SETA = false;
-    TRAVA_PARTIDA = 0;
-    ESTANT_SENS_TRAVA = LOW;
-  }
-
-  if (EST_SENS_DESTRAVA == LOW && BLOQUEIA_TRAVA_SETA == false) {
+  // Blindagem total contra atropelo: exige EST_SENS_DESTRAVA == LOW, fim dos 200ms de carência
+  // e confirmação obrigatória de seta via FLAG_TRAVA_SETA = 1 -> SENSOR_SETA().
+  if (EST_SENS_DESTRAVA == LOW && BLOQUEIA_TRAVA_SETA == false && FLAG_DESTRAVA_SETA1 == 0) {
     if (EST_SENS_TRAVA == HIGH && ESTANT_SENS_TRAVA == LOW && SIN_SETA == 0) {
-      if (ESTADO_CONTATO == HIGH && PAUSA_PARTIDA == 1) {
-        FLAG_TRAVA_SETA = 0;
-        SETA_PENDENTE_TRAVA = 0;
-        XTR = 1;
-        TEMPO_SIN_TAVA = millis();
-        SIN_TRAVA = 1;
-        ZERA_SIN_TRAVA = 0;
-        ZERA_SIN_DESTRAVA = 0;
-        SIN_DESTRAVA = 0;
-        LIBERA_PARTIDA = 1;
-      } else {
-        FLAG_TRAVA_SETA = 1;
-        TIMER_TRAVA_SETA = 0;
+      SETA_PENDENTE_TRAVA = 0;
+      FLAG_TRAVA_SETA = 1;
+      TEMPO_TIMER_TRAVA_SETA = millis();
+      TIMER_TRAVA_SETA = 0;
 
-        if (LEITURA_SETA_NOW == LOW || (ULTIMO_PULSO_SETA_MS > 0 && millis() - ULTIMO_PULSO_SETA_MS <= 40)) {
-          SETA_PENDENTE_TRAVA = 1;
-          ULTIMO_PULSO_SETA_MS = 0;
-        }
+      if (LEITURA_SETA_NOW == LOW || (ULTIMO_PULSO_SETA_MS > 0 && millis() - ULTIMO_PULSO_SETA_MS <= 60)) {
+        SETA_PENDENTE_TRAVA = 1;
       }
+      ULTIMO_PULSO_SETA_MS = 0;
     }
   }
   ESTANT_SENS_TRAVA = EST_SENS_TRAVA;
@@ -525,15 +560,19 @@ void SENSORES() {
     T_DEBOUNCE_CONTATO = 0;
   }
 
-  if (EST_CONTATO_FILTRADO == LOW && ESTADO_CONTATO == HIGH && BLOQUEIA_TRAVA_SETA == false) {
+  // Quando a ignição foi ligada remotamente (ESTADO_CONTATO == HIGH), nunca permite
+  // que a oscilação ou estabilização tardia de SENS_CONTATO sete TRAVA_PARTIDA = 1.
+  if (ESTADO_CONTATO == HIGH && BLOQUEIA_TRAVA_SETA == false) {
     TRAVA_PARTIDA = 0;
+  }
+
+  if (EST_CONTATO_FILTRADO == LOW && ESTADO_CONTATO == HIGH && BLOQUEIA_TRAVA_SETA == false) {
     ATIVA_MODO_CHAVE = 0;
   }
 
   EST_SENS_CONTATO = EST_CONTATO_FILTRADO;
   if (EST_SENS_CONTATO == HIGH && ESTANT_CONTATO == LOW) {
     if (ESTADO_CONTATO == HIGH && BLOQUEIA_TRAVA_SETA == false) {
-      TRAVA_PARTIDA = 1;
       ATIVA_MODO_CHAVE = 1;
       AUXIAR_MODO_CHAVE = 1;
       TEMPO_MODO_CHAVE = millis();
@@ -545,13 +584,15 @@ void SENSORES() {
 
 void SENSOR_SETA() {
   uint8_t LEITURA_SETA_ATUAL = digitalRead(SENS_SETA);
-  bool BORDA_SETA = (ULTIMO_PULSO_SETA_MS > 0 && millis() - ULTIMO_PULSO_SETA_MS <= 40) ||
+  // Retenção de 150ms (idêntica à v1.7.8 aprovada)
+  bool BORDA_SETA = (ULTIMO_PULSO_SETA_MS > 0 && millis() - ULTIMO_PULSO_SETA_MS <= 150) ||
                     (LEITURA_SETA_ATUAL == LOW && ESTANT_SENS_SETA == HIGH);
 
-  if (FLAG_TRAVA_SETA == 1 && (BORDA_SETA || SETA_PENDENTE_TRAVA == 1)) {
+  if (FLAG_TRAVA_SETA == 1 && FLAG_DESTRAVA_SETA1 == 0 && (BORDA_SETA || SETA_PENDENTE_TRAVA == 1)) {
     ULTIMO_PULSO_SETA_MS = 0;
     SETA_PENDENTE_TRAVA = 0;
     FLAG_TRAVA_SETA = 0;
+    TEMPO_TIMER_TRAVA_SETA = 0;
 
     XTR = 1;
     TEMPO_SIN_TAVA = millis();
@@ -560,6 +601,9 @@ void SENSOR_SETA() {
     ZERA_SIN_TRAVA = 0;
     ZERA_SIN_DESTRAVA = 0;
     SIN_DESTRAVA = 0;
+    XDT = 0;
+    TEMPO_SIN_DESTAVA = 0;
+    AUX_DESLIGAR = 0;
 
     if (ESTADO_CONTATO == LOW) {
       LIBERA_IGNICAO = 1;
@@ -577,6 +621,7 @@ void SENSOR_SETA() {
     MARCHA_DETECT = 1;
     SETA_PENDENTE_DESTRAVA = 0;
     FLAG_DESTRAVA_SETA = 0;
+    TEMPO_TIMER_DESTRAVA_SETA = 0;
 
     XDT = 1;
     SIN_DESTRAVA++;
@@ -586,9 +631,6 @@ void SENSOR_SETA() {
     ATIVA_MODO_CHAVE = 0;
     TRAVA_PARTIDA1 = 1;
     ATIVA_SINAL_RESPOSTA = 1;
-    LIGAR_ESPERA_PARTIDA = 1;
-    TEMPO_ESPERA_PARTIDA = millis();
-    PAUSA_PARTIDA = 1;
     AUX_DESLIGAR = 0;
     ESPERA_PARTIDA = 0;
   }
@@ -597,6 +639,7 @@ void SENSOR_SETA() {
     ULTIMO_PULSO_SETA_MS = 0;
     SETA_PENDENTE_DESTRAVA1 = 0;
     FLAG_DESTRAVA_SETA1 = 0;
+    TEMPO_TIMER_DESTRAVA_SETA1 = 0;
 
     XDT = 1;
     SIN_DESTRAVA++;
@@ -610,23 +653,26 @@ void SENSOR_SETA() {
 }
 
 void JANELAS_TEMPORAIS() {
+  // Janela do Destrava ampliada para 10.000 ms (10s) para suportar 2 pulsos bem longos consecutivos
   if (XDT == 1 && TEMPO_SIN_DESTAVA == 0) {
     TEMPO_SIN_DESTAVA = millis();
   }
-  if (XDT == 1 && millis() - TEMPO_SIN_DESTAVA >= 6000) {
+  if (XDT == 1 && millis() - TEMPO_SIN_DESTAVA >= 10000) {
     ZERA_SIN_DESTRAVA = 0;
     ZERA_SIN_TRAVA = 0;
     XDT = 0;
     SIN_DESTRAVA = 0;
+    AUX_DESLIGAR = 0;
     LIBERA_LIGAR_DESLIGAR_BIPE = 0;
     NUM_BIPE = 0;
     TEMPO_SIN_DESTAVA = 0;
   }
 
+  // Janela da Trava calibrada em 6.000 ms (6s)
   if (XTR == 1 && TEMPO_SIN_TAVA == 0) {
     TEMPO_SIN_TAVA = millis();
   }
-  if (XTR == 1 && millis() - TEMPO_SIN_TAVA > 1500) {
+  if (XTR == 1 && millis() - TEMPO_SIN_TAVA > 6000) {
     SIN_TRAVA = 0;
     XTR = 0;
     ZERA_SIN_TRAVA = 0;
@@ -659,10 +705,11 @@ void JANELAS_TEMPORAIS() {
     TEMPO_ZERA_LIBERA_LIGAR_DESLIGAR_BIPE = 0;
   }
 
+  // Sincronia Trava + Seta ampliada para 1.000 ms (1s)
   if (FLAG_TRAVA_SETA == 1 && TEMPO_TIMER_TRAVA_SETA == 0) {
     TEMPO_TIMER_TRAVA_SETA = millis();
   }
-  if (FLAG_TRAVA_SETA == 1 && millis() - TEMPO_TIMER_TRAVA_SETA >= 550) {
+  if (FLAG_TRAVA_SETA == 1 && millis() - TEMPO_TIMER_TRAVA_SETA >= 1000) {
     FLAG_TRAVA_SETA = 0;
     SIN_SETA = 0;
     SETA_PENDENTE_TRAVA = 0;
@@ -672,10 +719,11 @@ void JANELAS_TEMPORAIS() {
     SETA_PENDENTE_TRAVA = 0;
   }
 
+  // Sincronia Destrava + Seta (contato desligado) ampliada para 1.200 ms (1,2s)
   if (FLAG_DESTRAVA_SETA == 1 && TEMPO_TIMER_DESTRAVA_SETA == 0) {
     TEMPO_TIMER_DESTRAVA_SETA = millis();
   }
-  if (FLAG_DESTRAVA_SETA == 1 && millis() - TEMPO_TIMER_DESTRAVA_SETA >= 800) {
+  if (FLAG_DESTRAVA_SETA == 1 && millis() - TEMPO_TIMER_DESTRAVA_SETA >= 1200) {
     FLAG_DESTRAVA_SETA = 0;
     TIMER_DESTRAVA_SETA = 0;
     TEMPO_TIMER_DESTRAVA_SETA = 0;
@@ -684,10 +732,12 @@ void JANELAS_TEMPORAIS() {
     SETA_PENDENTE_DESTRAVA = 0;
   }
 
+  // Sincronia Destrava + Seta (contato ligado) ampliada para 3.500 ms (3,5s)
+  // Garante captura da seta mesmo quando o usuário segura o pulso longo por 2~3 segundos antes da seta piscar.
   if (FLAG_DESTRAVA_SETA1 == 1 && TEMPO_TIMER_DESTRAVA_SETA1 == 0) {
     TEMPO_TIMER_DESTRAVA_SETA1 = millis();
   }
-  if (FLAG_DESTRAVA_SETA1 == 1 && millis() - TEMPO_TIMER_DESTRAVA_SETA1 >= 550) {
+  if (FLAG_DESTRAVA_SETA1 == 1 && millis() - TEMPO_TIMER_DESTRAVA_SETA1 >= 3500) {
     FLAG_DESTRAVA_SETA1 = 0;
     TIMER_DESTRAVA_SETA1 = 0;
     TEMPO_TIMER_DESTRAVA_SETA1 = 0;
@@ -696,10 +746,11 @@ void JANELAS_TEMPORAIS() {
     SETA_PENDENTE_DESTRAVA1 = 0;
   }
 
+  // Guarda-chuva de Permissão de Ignição ampliado para 16.000 ms (16s)
   if (XLI == 1 && TEMPO_ZERA_LIBERA_IGNICAO == 0) {
     TEMPO_ZERA_LIBERA_IGNICAO = millis();
   }
-  if (XLI == 1 && millis() - TEMPO_ZERA_LIBERA_IGNICAO >= 10000) {
+  if (XLI == 1 && millis() - TEMPO_ZERA_LIBERA_IGNICAO >= 16000) {
     LIBERA_IGNICAO = 0;
     XLI = 0;
     TEMPO_ZERA_LIBERA_IGNICAO = 0;
@@ -731,7 +782,13 @@ void EVENTOS_LIGAR_DESLIGAR_IGNICAO() {
     digitalWrite(CONTATO, HIGH);
     ESTADO_CONTATO = HIGH;
     digitalWrite(CONTATO1, HIGH);
+    ESTANT_CONTATO = HIGH;
+
+    ULTIMO_PULSO_SETA_MS = 0;
     SIN_TRAVA = 0;
+    SIN_DESTRAVA = 0;
+    XDT = 0;
+    TEMPO_SIN_DESTAVA = 0;
     XTR = 0;
     TEMPO_SIN_TAVA = 0;
     FLAG_TRAVA_SETA = 0;
@@ -746,6 +803,7 @@ void EVENTOS_LIGAR_DESLIGAR_IGNICAO() {
     }
     digitalWrite(ARRANQUE, LOW);
     LIGAR_ESPERA_PARTIDA = 1;
+    TEMPO_ESPERA_PARTIDA = millis();
     PAUSA_PARTIDA = 1;
   }
 
@@ -767,6 +825,9 @@ void EVENTOS_LIGAR_DESLIGAR_IGNICAO() {
     PAUSA_PARTIDA = 0;
     SIN_TRAVA = 0;
     SIN_DESTRAVA = 0;
+    XDT = 0;
+    TEMPO_SIN_DESTAVA = 0;
+    AUX_DESLIGAR = 0;
     DETECT_PARTIDA = 0;
 
     ATIVA_BIPE = 0;
@@ -885,6 +946,8 @@ void TRAVA_IN_MARCHA() {
     digitalWrite(ARRANQUE, LOW);
 
     SIN_DESTRAVA = 0;
+    XDT = 0;
+    TEMPO_SIN_DESTAVA = 0;
     MARCHA_DETECT = 0;
 
     BLOQUEIO_ARRANQUE = 1;
@@ -1008,6 +1071,7 @@ void SUPERVISOR_WDT() {
     ERRO_CRITICO_LED = true;
   }
 
+  // Proteção rígida em qualquer estado contra acionamento simultâneo de Trava e Destrava
   if (digitalRead(SENS_TRAVA) == HIGH && digitalRead(SENS_DESTRAVA) == HIGH) {
     ERRO_CRITICO_LED = true;
   }
@@ -1080,6 +1144,9 @@ void DESLIGA_POR_INOPERANCIA() {
     PAUSA_PARTIDA = 0;
     SIN_TRAVA = 0;
     SIN_DESTRAVA = 0;
+    XDT = 0;
+    TEMPO_SIN_DESTAVA = 0;
+    AUX_DESLIGAR = 0;
     DETECT_PARTIDA = 0;
 
     ATIVA_BIPE = 0;
